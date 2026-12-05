@@ -1,0 +1,119 @@
+name: Update dist for Dependabot
+
+# Dependabot's npm updates can change the bundled output, but Dependabot does not
+# rebuild dist/, so "Verify committed dist is up to date" in CI fails. This workflow
+# rebuilds dist/ and, when it changed, pushes it to the pull request branch.
+#
+# NOTE: The push uses GITHUB_TOKEN, so the workflow runs for the new commit (CI,
+# CodeQL) wait for approval. Approve them from the pull request's merge box.
+
+on:
+  pull_request:
+    paths:
+      - package.json
+      - package-lock.json
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # NOTE: This job runs code from the updated dependencies, so it gets a read-only
+  # token and skips install scripts. The push happens in the commit job, which
+  # runs no npm at all.
+  build:
+    if: github.event.pull_request.user.login == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.diff.outputs.changed }}
+
+    steps:
+      - name: Git Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Build the pull request head, not the default merge commit, because
+          # the result is committed on top of the head.
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .node-version
+
+      - run: npm ci --ignore-scripts
+      # ncc deletes only stale *.js / *.cjs in its output directory, so start from
+      # an empty dist/ to drop any other files it no longer emits.
+      - run: rm -rf dist
+      - run: npm run dist
+
+      - name: Check whether dist changed
+        id: diff
+        run: |
+          # git status (not git diff) also catches files that ncc newly emits.
+          if [ -n "$(git status --porcelain -- dist)" ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Upload dist
+        if: steps.diff.outputs.changed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
+
+  commit:
+    needs: build
+    if: needs.build.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write # push the rebuilt dist/ to the pull request branch
+
+    steps:
+      - name: Git Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          # Needed by git push below.
+          persist-credentials: true
+
+      # Replace dist/ as a whole so that files ncc no longer emits are removed.
+      - name: Remove old dist
+        run: rm -rf dist
+
+      - name: Download dist
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+
+      - name: Commit and push
+        env:
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A -- dist
+          # "[dependabot skip]" lets Dependabot keep rebasing the pull request
+          # (force-pushing over this commit); this workflow then runs again.
+          git commit -m "chore(dist): rebuild dist/ after dependency update" -m "[dependabot skip]"
+          # Push only while the branch still points at the commit this run built from.
+          # If Dependabot updated it meanwhile, that update starts a new run; if the
+          # branch was deleted (e.g. a re-run after merge), it must not be recreated.
+          git push --force-with-lease="refs/heads/${HEAD_REF}:${HEAD_SHA}" \
+            origin "HEAD:refs/heads/${HEAD_REF}"
